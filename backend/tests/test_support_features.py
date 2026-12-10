@@ -52,6 +52,8 @@ def test_prediction_api_integrates_existing_model_and_support_features():
     from app.main import app
 
     client = TestClient(app)
+    auth = client.post("/api/auth/register", json={"email": "test1@example.com", "password": "password123"}).json()
+    headers = {"Authorization": f"Bearer {auth['token']}"}
     start = datetime(2026, 11, 17, 10, 0)
     values = [110, 112, 115, 117, 120, 122, 119, 118, 116, 115, 114, 112,
               110, 108, 106, 104, 102, 101, 100, 98, 99, 100, 102, 105]
@@ -59,7 +61,7 @@ def test_prediction_api_integrates_existing_model_and_support_features():
         {"timestamp": (start + timedelta(minutes=5 * index)).isoformat(), "glucose": value}
         for index, value in enumerate(values)
     ]
-    response = client.post("/api/predict", json={"readings": readings})
+    response = client.post("/api/predict", json={"readings": readings}, headers=headers)
     assert response.status_code == 200
     body = response.json()
     assert "six_step" in body["predictions"]
@@ -72,13 +74,13 @@ def test_prediction_api_integrates_existing_model_and_support_features():
     assert body["explainability"]["top_influential_readings"]
     assert body["prediction_uncertainty"]["calibrated_confidence_interval_available"] is False
     assert body["history_id"]
-    saved_list = client.get("/api/history")
+    saved_list = client.get("/api/history", headers=headers)
     assert saved_list.status_code == 200
     assert any(item["id"] == body["history_id"] for item in saved_list.json()["items"])
-    saved_detail = client.get(f"/api/history/{body['history_id']}")
+    saved_detail = client.get(f"/api/history/{body['history_id']}", headers=headers)
     assert saved_detail.status_code == 200
     assert saved_detail.json()["result"]["latest_glucose"] == body["latest_glucose"]
-    analytics = client.get("/api/analytics")
+    analytics = client.get("/api/analytics", headers=headers)
     assert analytics.status_code == 200
     assert analytics.json()["count"] >= len(readings)
 
@@ -173,12 +175,14 @@ def test_pdf_report_endpoint_for_saved_prediction():
     from fastapi.testclient import TestClient
     from app.main import app
     client = TestClient(app)
+    auth = client.post("/api/auth/register", json={"email": "test2@example.com", "password": "password123"}).json()
+    headers = {"Authorization": f"Bearer {auth['token']}"}
     start = datetime(2026, 11, 17, 10, 0)
     readings = [{"timestamp": (start + timedelta(minutes=5*i)).isoformat(), "glucose": 100 + i} for i in range(6)]
-    response = client.post("/api/predict", json={"readings": readings})
+    response = client.post("/api/predict", json={"readings": readings}, headers=headers)
     assert response.status_code == 200
     record_id = response.json()["history_id"]
-    report = client.get(f"/api/history/{record_id}/report.pdf")
+    report = client.get(f"/api/history/{record_id}/report.pdf", headers=headers)
     assert report.status_code == 200
     assert report.headers["content-type"] == "application/pdf"
     assert report.content.startswith(b"%PDF")
@@ -218,6 +222,8 @@ def test_meal_tracking_uses_measured_readings_before_and_after_meal():
     from app.main import app
 
     client = TestClient(app)
+    auth = client.post("/api/auth/register", json={"email": "test3@example.com", "password": "password123"}).json()
+    headers = {"Authorization": f"Bearer {auth['token']}"}
     start = datetime(2026, 11, 18, 12, 5)
     meal_time = datetime(2026, 11, 18, 13, 0)
     readings = []
@@ -234,7 +240,7 @@ def test_meal_tracking_uses_measured_readings_before_and_after_meal():
             "meal_datetime": meal_time.isoformat(),
             "quantity": "1 bowl",
         },
-    })
+    }, headers=headers)
     assert response.status_code == 200
     analysis = response.json()["meal_response_analysis"]
     assert analysis["status"] == "complete"
@@ -242,6 +248,6 @@ def test_meal_tracking_uses_measured_readings_before_and_after_meal():
     assert analysis["after_meal"]["glucose_mg_dl"] == 165
     assert analysis["observed_change_mg_dl"] == 50
 
-    detail = client.get(f"/api/history/{response.json()['history_id']}")
+    detail = client.get(f"/api/history/{response.json()['history_id']}", headers=headers)
     assert detail.status_code == 200
     assert detail.json()["request"]["meal"]["food_name"] == "rice and dal"

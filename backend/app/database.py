@@ -1,87 +1,67 @@
-"""Small local SQLite store for GlucoRAG prediction history.
-
-By default the database lives in backend/data/glucorag_history.db. Set
-GLUCORAG_DB_PATH to use another persistent location.
-"""
-import json
-import os
-import sqlite3
+"""SQLite persistence for user accounts and per-user prediction history."""
+import json, os, sqlite3, hashlib, secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-
 def database_path() -> Path:
-    configured = os.getenv("GLUCORAG_DB_PATH")
-    if configured:
-        path = Path(configured).expanduser().resolve()
-    else:
-        path = Path(__file__).resolve().parents[1] / "data" / "glucorag_history.db"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+    configured=os.getenv('GLUCORAG_DB_PATH')
+    path=Path(configured).expanduser().resolve() if configured else Path(__file__).resolve().parents[1]/'data'/'glucorag_history.db'
+    path.parent.mkdir(parents=True,exist_ok=True); return path
 
+def connect():
+    c=sqlite3.connect(database_path(),timeout=15); c.row_factory=sqlite3.Row; return c
 
-def connect() -> sqlite3.Connection:
-    connection = sqlite3.connect(database_path(), timeout=15)
-    connection.row_factory = sqlite3.Row
-    return connection
+def _hash(password, salt=None):
+    salt=salt or secrets.token_hex(16)
+    digest=hashlib.pbkdf2_hmac('sha256',password.encode(),bytes.fromhex(salt),240000).hex()
+    return salt,digest
 
+def initialize_database():
+    with connect() as c:
+        c.execute('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT,email TEXT UNIQUE NOT NULL,password_salt TEXT NOT NULL,password_hash TEXT NOT NULL,created_at TEXT NOT NULL)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id),created_at TEXT NOT NULL)''')
+        c.execute('''CREATE TABLE IF NOT EXISTS prediction_history(id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,latest_glucose REAL NOT NULL,risk_label TEXT NOT NULL,six_step REAL NOT NULL,twelve_step REAL NOT NULL,request_json TEXT NOT NULL,response_json TEXT NOT NULL)''')
+        cols=[r['name'] for r in c.execute('PRAGMA table_info(prediction_history)').fetchall()]
+        if 'user_id' not in cols: c.execute('ALTER TABLE prediction_history ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1')
+        c.execute('CREATE INDEX IF NOT EXISTS idx_prediction_user_created ON prediction_history(user_id,created_at DESC)')
 
-def initialize_database() -> None:
-    with connect() as connection:
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS prediction_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                latest_glucose REAL NOT NULL,
-                risk_label TEXT NOT NULL,
-                six_step REAL NOT NULL,
-                twelve_step REAL NOT NULL,
-                request_json TEXT NOT NULL,
-                response_json TEXT NOT NULL
-            )
-        """)
-        connection.execute("CREATE INDEX IF NOT EXISTS idx_prediction_created ON prediction_history(created_at DESC)")
+def create_user(email,password):
+    email=email.strip().lower(); salt,digest=_hash(password)
+    try:
+        with connect() as c:
+            cur=c.execute('INSERT INTO users(email,password_salt,password_hash,created_at) VALUES(?,?,?,?)',(email,salt,digest,datetime.now(timezone.utc).isoformat()))
+            return {'id':cur.lastrowid,'email':email}
+    except sqlite3.IntegrityError: return None
 
+def login_user(email,password):
+    with connect() as c: row=c.execute('SELECT * FROM users WHERE email=?',(email.strip().lower(),)).fetchone()
+    if not row: return None
+    _,digest=_hash(password,row['password_salt'])
+    if not secrets.compare_digest(digest,row['password_hash']): return None
+    token=secrets.token_urlsafe(36)
+    with connect() as c: c.execute('INSERT INTO sessions(token,user_id,created_at) VALUES(?,?,?)',(token,row['id'],datetime.now(timezone.utc).isoformat()))
+    return {'token':token,'user':{'id':row['id'],'email':row['email']}}
 
-def save_prediction(request_data: dict[str, Any], response_data: dict[str, Any]) -> dict[str, Any]:
-    created_at = datetime.now(timezone.utc).isoformat()
-    with connect() as connection:
-        cursor = connection.execute(
-            """INSERT INTO prediction_history
-               (created_at, latest_glucose, risk_label, six_step, twelve_step, request_json, response_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
-            (
-                created_at,
-                float(response_data["latest_glucose"]),
-                str(response_data["risk_analysis"]["overall_label"]),
-                float(response_data["predictions"]["six_step"]["glucose_mg_dl"]),
-                float(response_data["predictions"]["twelve_step"]["glucose_mg_dl"]),
-                json.dumps(request_data, default=str),
-                json.dumps(response_data, default=str),
-            ),
-        )
-        record_id = cursor.lastrowid
-    return {"id": record_id, "created_at": created_at}
+def user_for_token(token):
+    if not token:return None
+    with connect() as c: row=c.execute('SELECT u.id,u.email FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=?',(token,)).fetchone()
+    return dict(row) if row else None
 
+def delete_session(token):
+    with connect() as c:c.execute('DELETE FROM sessions WHERE token=?',(token,))
 
-def list_predictions(limit: int = 100) -> list[dict[str, Any]]:
-    with connect() as connection:
-        rows = connection.execute(
-            "SELECT id, created_at, latest_glucose, risk_label, six_step, twelve_step FROM prediction_history ORDER BY id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-    return [dict(row) for row in rows]
+def save_prediction(request_data:dict[str,Any],response_data:dict[str,Any],user_id:int=1):
+    created=datetime.now(timezone.utc).isoformat()
+    with connect() as c:
+        cur=c.execute('''INSERT INTO prediction_history(user_id,created_at,latest_glucose,risk_label,six_step,twelve_step,request_json,response_json) VALUES(?,?,?,?,?,?,?,?)''',(user_id,created,float(response_data['latest_glucose']),str(response_data['risk_analysis']['overall_label']),float(response_data['predictions']['six_step']['glucose_mg_dl']),float(response_data['predictions']['twelve_step']['glucose_mg_dl']),json.dumps(request_data,default=str),json.dumps(response_data,default=str)))
+    return {'id':cur.lastrowid,'created_at':created}
 
+def list_predictions(limit=100,user_id=1):
+    with connect() as c: rows=c.execute('SELECT id,created_at,latest_glucose,risk_label,six_step,twelve_step FROM prediction_history WHERE user_id=? ORDER BY id DESC LIMIT ?',(user_id,limit)).fetchall()
+    return [dict(r) for r in rows]
 
-def get_prediction(record_id: int) -> dict[str, Any] | None:
-    with connect() as connection:
-        row = connection.execute("SELECT * FROM prediction_history WHERE id = ?", (record_id,)).fetchone()
-    if row is None:
-        return None
-    return {
-        "id": row["id"],
-        "created_at": row["created_at"],
-        "request": json.loads(row["request_json"]),
-        "result": json.loads(row["response_json"]),
-    }
+def get_prediction(record_id,user_id=1):
+    with connect() as c: row=c.execute('SELECT * FROM prediction_history WHERE id=? AND user_id=?',(record_id,user_id)).fetchone()
+    if not row:return None
+    return {'id':row['id'],'created_at':row['created_at'],'request':json.loads(row['request_json']),'result':json.loads(row['response_json'])}

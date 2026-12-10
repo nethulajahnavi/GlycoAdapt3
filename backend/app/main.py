@@ -4,19 +4,20 @@ The existing Transformer checkpoint remains the prediction backbone. Supporting
 features are separate, readable modules so they can be maintained independently.
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from io import BytesIO
 import math
 from typing import List, Optional
+from urllib.parse import urlparse
 
 import torch
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from app.chatbot import answer_question
-from app.database import initialize_database, save_prediction, list_predictions, get_prediction
+from app.database import initialize_database, save_prediction, list_predictions, get_prediction, create_user, login_user, user_for_token, delete_session
 from app.hospitals import find_nearby_hospitals
 from app.model import load_glucorag_model
 from app.recommendations import build_recommendations
@@ -25,6 +26,48 @@ from app.trend_analysis import analyze_trend
 
 model, device = load_glucorag_model()
 initialize_database()
+
+app = FastAPI(title="GlycoAdapt API", description="Glucose forecasting research prototype", version="3.0.0")
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    path=request.url.path
+    if path.startswith("/api/") and path not in ("/api/health", "/api/auth/register", "/api/auth/login"):
+        auth=request.headers.get("Authorization", "")
+        user=user_for_token(auth[7:].strip()) if auth.lower().startswith("bearer ") else None
+        if not user:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=401, content={"detail":"Please sign in to continue."})
+        request.state.user=user
+    return await call_next(request)
+
+class AuthRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=128)
+
+@app.post("/api/auth/register")
+def register_account(data: AuthRequest):
+    if "@" not in data.email or "." not in data.email.rsplit("@",1)[-1]:
+        raise HTTPException(status_code=400, detail="Enter a valid email address.")
+    user=create_user(data.email, data.password)
+    if not user: raise HTTPException(status_code=409, detail="An account with this email already exists.")
+    session=login_user(data.email,data.password)
+    return session
+
+@app.post("/api/auth/login")
+def authenticate_account(data: AuthRequest):
+    session=login_user(data.email,data.password)
+    if not session: raise HTTPException(status_code=401, detail="Email or password is incorrect.")
+    return session
+
+@app.post("/api/auth/logout")
+def logout_account(request: Request):
+    auth=request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "): delete_session(auth[7:].strip())
+    return {"status":"signed_out"}
+
+@app.get("/api/auth/me")
+def current_account(request: Request): return {"user":request.state.user}
 
 
 def _run_model(values):
@@ -158,12 +201,6 @@ def build_reading_analytics(readings):
         "note": "Descriptive statistics of submitted readings only; not continuous monitoring or a clinical interpretation.",
     }
 
-app = FastAPI(
-    title="GlucoRAG API",
-    description="Transformer glucose forecasting with educational risk screening and patient-support tools.",
-    version="2.0.0",
-)
-
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "http://localhost:3000", "http://127.0.0.1:3000"],
@@ -196,6 +233,12 @@ class PredictionRequest(BaseModel):
     readings: List[GlucoseReading]
     static_features: Optional[StaticFeatures] = None
     meal: Optional[MealEntry] = None
+
+
+class NightscoutFetchRequest(BaseModel):
+    site_url: str = Field(min_length=8, max_length=500)
+    access_token: Optional[str] = Field(default=None, max_length=1000)
+    count: int = Field(default=24, ge=1, le=24)
 
 
 class ChatRequest(BaseModel):
@@ -233,8 +276,95 @@ def model_info():
     }
 
 
+@app.post("/api/nightscout/fetch")
+def fetch_nightscout_readings(request: NightscoutFetchRequest):
+    """Fetch recent read-only SGV entries from a user's Nightscout site.
+
+    The access token is used for this request only; it is not saved in the
+    prediction database. Prefer a Nightscout read-only token over API_SECRET.
+    """
+    import httpx
+
+    raw_url = request.site_url.strip().rstrip("/")
+    parsed = urlparse(raw_url)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+        raise HTTPException(
+            status_code=400,
+            detail="Enter a valid HTTPS Nightscout site URL, for example https://your-site.example.com.",
+        )
+    if parsed.query or parsed.fragment:
+        raise HTTPException(status_code=400, detail="Enter only the Nightscout site address, without query parameters or fragments.")
+
+    endpoint_url = f"{raw_url}/api/v1/entries/sgv.json"
+    params = {"count": request.count}
+    if request.access_token:
+        params["token"] = request.access_token.strip()
+
+    try:
+        with httpx.Client(timeout=15.0, follow_redirects=False) as client:
+            response = client.get(endpoint_url, params=params, headers={"Accept": "application/json"})
+        if response.status_code in (401, 403):
+            raise HTTPException(status_code=401, detail="Nightscout rejected access. Check the site URL and read-only access token, or ask the owner to enable read access.")
+        response.raise_for_status()
+        entries = response.json()
+    except HTTPException:
+        raise
+    except httpx.TimeoutException as error:
+        raise HTTPException(status_code=504, detail="Nightscout did not respond within 15 seconds. Try again.") from error
+    except (httpx.HTTPError, ValueError) as error:
+        raise HTTPException(status_code=502, detail="Could not retrieve readings from Nightscout. Verify the URL and site availability.") from error
+
+    if not isinstance(entries, list):
+        raise HTTPException(status_code=502, detail="Nightscout returned an unexpected response format.")
+
+    readings = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("sgv") is None:
+            continue
+        try:
+            glucose = float(entry["sgv"])
+            raw_date = entry.get("date")
+            if raw_date is not None:
+                timestamp = datetime.fromtimestamp(float(raw_date) / 1000.0, tz=timezone.utc)
+            elif entry.get("dateString"):
+                timestamp = datetime.fromisoformat(str(entry["dateString"]).replace("Z", "+00:00"))
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=timezone.utc)
+            else:
+                continue
+            if not math.isfinite(glucose) or glucose <= 0 or glucose > 1000:
+                continue
+            readings.append({"timestamp": timestamp.isoformat(), "glucose": round(glucose, 2)})
+        except (TypeError, ValueError, OverflowError):
+            continue
+
+    # Nightscout commonly returns newest-first; the prediction API expects
+    # chronological input, so sort and retain the latest requested readings.
+    readings.sort(key=lambda item: item["timestamp"])
+    readings = readings[-request.count:]
+    if not readings:
+        raise HTTPException(status_code=404, detail="No valid glucose entries were found. Check that this Nightscout site has CGM data.")
+
+    return {
+        "status": "success",
+        "source": "Nightscout",
+        "count": len(readings),
+        "readings": readings,
+        "notice": "Readings were fetched from Nightscout. Review the timestamps and values before generating a forecast.",
+    }
+
+
+@app.post("/api/nightscout/demo")
+def demo_nightscout_readings():
+    """Return clearly-labelled synthetic entries using Nightscout's SGV shape."""
+    now=datetime.now(timezone.utc)
+    values=[108,111,115,119,123,120,117,121,126,124,120,118,116,119,122,125,121,118,114,117,120,123,119,116]
+    readings=[{"timestamp":(now.replace(second=0,microsecond=0)-__import__('datetime').timedelta(minutes=5*(len(values)-1-i))).isoformat(),"glucose":v} for i,v in enumerate(values)]
+    return {"status":"success","source":"Demo Nightscout (synthetic)","count":len(readings),"readings":readings,"notice":"Synthetic demonstration data only. These are not real patient readings."}
+
+
 @app.post("/api/predict")
-def predict(request: PredictionRequest):
+def predict(request: PredictionRequest, http_request: Request):
     if not 1 <= len(request.readings) <= 24:
         raise HTTPException(status_code=400, detail="Enter between 1 and 24 glucose readings.")
 
@@ -300,16 +430,16 @@ def predict(request: PredictionRequest):
         "patient_context": request.static_features.model_dump(exclude_none=True) if request.static_features else {},
         "notice": "Research prototype. Predictions are experimental and are not validated for clinical decisions. Output steps are not guaranteed clock-time horizons.",
     }
-    saved = save_prediction(request.model_dump(mode="json", exclude_none=True), response_data)
+    saved = save_prediction(request.model_dump(mode="json", exclude_none=True), response_data, http_request.state.user["id"])
     response_data["history_id"] = saved["id"]
     response_data["saved_at"] = saved["created_at"]
     return response_data
 
 
 @app.get("/api/history")
-def prediction_history(limit: int = Query(100, ge=1, le=500)):
+def prediction_history(request: Request, limit: int = Query(100, ge=1, le=500)):
     """Return saved prediction summaries from the local SQLite database."""
-    items = list_predictions(limit)
+    items = list_predictions(limit, request.state.user["id"])
     return {"items": items, "count": len(items)}
 
 
@@ -342,19 +472,19 @@ def enrich_saved_record(record):
 
 
 @app.get("/api/history/{record_id}")
-def prediction_history_detail(record_id: int):
-    record = get_prediction(record_id)
+def prediction_history_detail(record_id: int, request: Request):
+    record = get_prediction(record_id, request.state.user["id"])
     if record is None:
         raise HTTPException(status_code=404, detail="Saved prediction was not found.")
     return enrich_saved_record(record)
 
 
 @app.get("/api/analytics")
-def saved_glucose_analytics(limit: int = Query(500, ge=1, le=500)):
+def saved_glucose_analytics(request: Request, limit: int = Query(500, ge=1, le=500)):
     """Aggregate submitted glucose readings across persistent prediction history."""
     unique = {}
-    for summary in list_predictions(limit):
-        record = get_prediction(summary["id"])
+    for summary in list_predictions(limit, request.state.user["id"]):
+        record = get_prediction(summary["id"], request.state.user["id"])
         if not record:
             continue
         for reading in record.get("request", {}).get("readings", []):
@@ -383,8 +513,8 @@ def saved_glucose_analytics(limit: int = Query(500, ge=1, le=500)):
 
 
 @app.get("/api/history/{record_id}/report.pdf")
-def download_patient_report(record_id: int):
-    record = get_prediction(record_id)
+def download_patient_report(record_id: int, request: Request):
+    record = get_prediction(record_id, request.state.user["id"])
     if record is None:
         raise HTTPException(status_code=404, detail="Saved prediction was not found.")
     try:

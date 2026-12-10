@@ -120,6 +120,7 @@ Keep the key in `backend/.env` only. Never place it in frontend environment vari
 | GET | `/` | API identity |
 | GET | `/api/health` | Backend/model health |
 | GET | `/api/model-info` | Model configuration and limitations |
+| POST | `/api/nightscout/fetch` | Fetch recent timestamped SGV readings from a Nightscout site using an optional read-only access token |
 | POST | `/api/predict` | Forecast, risk screening, graph data, alerts, trends, recommendations and optional meal-response analysis |
 | POST | `/api/recommendations` | General suggestions for a supplied risk object |
 | POST | `/api/chat` | Detailed offline/optional generated patient education |
@@ -142,7 +143,7 @@ The backend support tests cover threshold boundaries, worst-risk selection, tren
 - The API accepts 1–24 readings. The architecture has a 24-position input embedding; the original training setup should be verified before interpreting shorter sequences clinically.
 - Output heads are labelled 6-step and 12-step. Their clock-time meaning is not guaranteed unless the exact training sampling interval and target definition are verified.
 - Risk bands (below 54, 54–69, 70–180, 181–249, 250+ mg/dL) are broad educational thresholds, not individualized targets. The main patient risk label applies only to the latest submitted reading; forecast risks are shown separately.
-- The prototype does not connect to a live CGM stream and does not check real-time glucose. It analyses timestamped readings manually submitted for each prediction run.
+- Nightscout import fetches a one-time batch of recent readings when the user presses Fetch; it is not a continuous live CGM stream or background sync. Users can also enter or edit readings manually. Review imported timestamps and values before each prediction.
 - Forecast values are model outputs and can be wrong. The app does not independently validate sensor readings.
 - OpenStreetMap facility data may be incomplete or stale. Distance is straight-line distance, not road travel time. A listed facility is not guaranteed to be open or provide emergency care; call to confirm.
 - Prediction inputs and full prediction outputs are saved in a local SQLite database at `backend/data/glucorag_history.db`. The dashboard reloads saved history after refresh/restart, and selecting a history row reopens that complete review. The database is created automatically on backend startup. Set `GLUCORAG_DB_PATH` to choose a different persistent database path.
@@ -166,3 +167,18 @@ The backend support tests cover threshold boundaries, worst-risk selection, tren
 - This is a descriptive association only; it does not prove the meal caused the change and is not clinical advice. Meal details are not passed to the existing Transformer checkpoint.
 
 - **Optional meal tracking:** Meal details are entered alongside CGM readings, stored with the existing SQLite prediction history, shown in the review and included in the PDF report. The analysis uses only actual submitted readings and does not alter the Transformer forecast.
+
+
+## Nightscout import setup
+
+On the **New prediction** page, enter the user's Nightscout HTTPS site URL. If the site requires authentication, enter a **read-only access token** created by the Nightscout site owner. Select 6, 12, 18 or 24 recent readings and choose **Fetch glucose readings**. Imported values populate the same editable table used for manual entry; users can correct them or add/remove rows before running a prediction.
+
+For safety, do not ask users for their Nightscout `API_SECRET` or administrator password. The access token is sent to the GlycoAdapt backend only for the fetch request and is not written to the prediction-history database. This prototype does not persist Nightscout credentials, implement user accounts, encrypt patient records, or provide multi-user isolation. Use HTTPS and a read-only token, and do not deploy this prototype with identifiable patient data until proper authentication, encrypted secret storage, access controls, and privacy review are implemented.
+
+## Local accounts, SQLite and Nightscout demo
+
+The application now opens with a sign-in/create-account screen. Accounts and sessions are stored in SQLite at `backend/data/glucorag_history.db`; passwords are PBKDF2-SHA256 hashed, API routes require a bearer session, and prediction history is scoped to the signed-in account. The SQLite schema is initialized automatically at backend startup.
+
+On **New prediction**, use **Try demo data** to load 24 synthetic, five-minute glucose readings without a Nightscout account. The demo response is labelled synthetic and does not contact Nightscout. For a real connection, provide the user's HTTPS Nightscout URL and a read-only token if required. The token is used for the fetch request only and is not persisted. Manual timestamped entry remains available.
+
+See `README-SETUP.txt` for Windows/VS Code setup instructions and prototype security limitations.

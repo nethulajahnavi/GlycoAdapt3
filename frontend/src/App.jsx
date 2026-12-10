@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import {
-  Activity, LayoutDashboard, ClipboardList, TrendingUp, MessageCircle,
+  Activity, LayoutDashboard, ClipboardList, TrendingUp, MessageCircle, LogOut,
   MapPinned, Info, Plus, Trash2, ArrowRight, Clock, ShieldCheck,
   AlertTriangle, CheckCircle2, Menu, X, HeartPulse, Utensils, Send,
   MapPin, Phone, ExternalLink, RefreshCw, Bot, Sparkles, ChevronRight, Download
@@ -13,6 +13,11 @@ import "./index.css";
 
 // Use Vite proxy by default; set VITE_API_URL only when frontend/backend are on different hosts.
 const API_URL = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
+async function apiFetch(url, options = {}) {
+  const token = localStorage.getItem("glycoadapt_token");
+  const headers = { ...(options.headers || {}), ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+  return fetch(url, { ...options, headers });
+}
 const navigation = [
   { id: "overview", label: "Overview", icon: LayoutDashboard },
   { id: "entry", label: "New prediction", icon: ClipboardList },
@@ -48,10 +53,23 @@ function riskIcon(severity) {
 }
 
 function App() {
+  const [authToken, setAuthToken] = useState(() => localStorage.getItem("glycoadapt_token") || "");
+  const [authMode, setAuthMode] = useState("login");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [currentUser, setCurrentUser] = useState(null);
   const [page, setPage] = useState("overview");
   const [mobileMenu, setMobileMenu] = useState(false);
   const [readings, setReadings] = useState(() => makeReadings(6, 5));
   const [interval, setInterval] = useState("5");
+  const [glucoseSourceMode, setGlucoseSourceMode] = useState("demo");
+  const [nightscoutUrl, setNightscoutUrl] = useState("");
+  const [nightscoutToken, setNightscoutToken] = useState("");
+  const [nightscoutCount, setNightscoutCount] = useState("24");
+  const [nightscoutLoading, setNightscoutLoading] = useState(false);
+  const [nightscoutNotice, setNightscoutNotice] = useState("");
   const [patient, setPatient] = useState({ age: "", gender: "", diabetes_type: "" });
   const [meal, setMeal] = useState({ enabled: false, meal_type: "breakfast", food_name: "", meal_datetime: localDateTime(new Date()), quantity: "" });
   const [result, setResult] = useState(null);
@@ -76,17 +94,19 @@ function App() {
   const [manualLon, setManualLon] = useState("");
 
   useEffect(() => {
-    fetch(`${API_URL}/api/health`)
+    if (!authToken) return;
+    apiFetch(`${API_URL}/api/auth/me`).then(r => r.ok ? r.json() : Promise.reject()).then(d => setCurrentUser(d.user)).catch(() => { localStorage.removeItem("glycoadapt_token"); setAuthToken(""); });
+    apiFetch(`${API_URL}/api/health`)
       .then((response) => response.ok ? response.json() : Promise.reject())
       .then((data) => setApiStatus(data.model_loaded ? "online" : "model unavailable"))
       .catch(() => setApiStatus("offline"));
 
-    fetch(`${API_URL}/api/analytics?limit=500`)
+    apiFetch(`${API_URL}/api/analytics?limit=500`)
       .then((response) => response.ok ? response.json() : Promise.reject())
       .then((data) => setSavedAnalytics(data))
       .catch(() => {});
     // Restore saved prediction history and the most recent review after refresh/restart.
-    fetch(`${API_URL}/api/history?limit=100`)
+    apiFetch(`${API_URL}/api/history?limit=100`)
       .then((response) => response.ok ? response.json() : Promise.reject())
       .then(async (data) => {
         const items = (data.items || []).map((item) => ({
@@ -99,7 +119,7 @@ function App() {
         }));
         setHistory(items);
         if (items.length) {
-          const detailResponse = await fetch(`${API_URL}/api/history/${items[0].id}`);
+          const detailResponse = await apiFetch(`${API_URL}/api/history/${items[0].id}`);
           if (detailResponse.ok) {
             const detail = await detailResponse.json();
             setResult({ ...detail.result, history_id: detail.id, saved_at: detail.created_at });
@@ -107,7 +127,13 @@ function App() {
         }
       })
       .catch(() => {});
-  }, []);
+  }, [authToken]);
+
+  const submitAuth = async (event) => {
+    event.preventDefault(); setAuthError(""); setAuthBusy(true);
+    try { const response = await fetch(`${API_URL}/api/auth/${authMode === "register" ? "register" : "login"}`, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({email:authEmail,password:authPassword}) }); const data=await response.json().catch(()=>({})); if(!response.ok) throw new Error(data.detail || "Could not authenticate."); localStorage.setItem("glycoadapt_token",data.token); setAuthToken(data.token); setCurrentUser(data.user); setAuthPassword(""); } catch(e) { setAuthError(e.message); } finally { setAuthBusy(false); }
+  };
+  const signOut = async () => { try { await apiFetch(`${API_URL}/api/auth/logout`,{method:"POST"}); } catch {} localStorage.removeItem("glycoadapt_token"); setAuthToken(""); setCurrentUser(null); setResult(null); setHistory([]); };
 
   const navigate = (nextPage) => {
     setPage(nextPage);
@@ -126,6 +152,45 @@ function App() {
   };
   const removeReading = (id) => {
     if (readings.length > 1) setReadings((current) => current.filter((item) => item.id !== id));
+  };
+
+  const fetchNightscoutReadings = async () => {
+    setError("");
+    setNightscoutNotice("");
+    if (!nightscoutUrl.trim()) return setError("Enter your Nightscout site URL first.");
+    setNightscoutLoading(true);
+    try {
+      const response = await apiFetch(`${API_URL}/api/nightscout/fetch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          site_url: nightscoutUrl.trim(),
+          ...(nightscoutToken.trim() ? { access_token: nightscoutToken.trim() } : {}),
+          count: Number(nightscoutCount),
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || `Nightscout request failed (HTTP ${response.status}).`);
+      const imported = (data.readings || []).map((item) => ({
+        id: crypto.randomUUID(),
+        timestamp: localDateTime(new Date(item.timestamp)),
+        glucose: String(item.glucose),
+      }));
+      if (!imported.length) throw new Error("No glucose readings were returned by Nightscout.");
+      setReadings(imported);
+      setInterval("5");
+      setNightscoutNotice(`${imported.length} readings imported. Review or edit them below before generating your forecast.`);
+    } catch (requestError) {
+      setError(requestError.message === "Failed to fetch" ? "Cannot reach the GlycoAdapt backend. Start the FastAPI server and try again." : requestError.message);
+    } finally {
+      setNightscoutLoading(false);
+    }
+  };
+
+  const loadDemoReadings = async () => {
+    setError(""); setNightscoutNotice(""); setNightscoutLoading(true);
+    try { const response=await apiFetch(`${API_URL}/api/nightscout/demo`,{method:"POST"}); const data=await response.json().catch(()=>({})); if(!response.ok) throw new Error(data.detail || "Could not load demo readings."); const imported=data.readings.map(item=>({id:crypto.randomUUID(),timestamp:localDateTime(new Date(item.timestamp)),glucose:String(item.glucose)})); setReadings(imported); setInterval("5"); setNightscoutNotice(`${imported.length} synthetic demo readings loaded. These are not real patient data.`); }
+    catch(e){setError(e.message);} finally{setNightscoutLoading(false);}
   };
 
   const submitPrediction = async (event) => {
@@ -159,13 +224,13 @@ function App() {
         setLoading(false);
         return setError("Enter the food name and meal date/time, or turn off meal tracking.");
       }
-      const response = await fetch(`${API_URL}/api/predict`, {
+      const response = await apiFetch(`${API_URL}/api/predict`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.detail || `Prediction request failed (HTTP ${response.status}).`);
       setResult(data);
-      fetch(`${API_URL}/api/analytics?limit=500`).then((response) => response.ok ? response.json() : Promise.reject()).then(setSavedAnalytics).catch(() => {});
+      apiFetch(`${API_URL}/api/analytics?limit=500`).then((response) => response.ok ? response.json() : Promise.reject()).then(setSavedAnalytics).catch(() => {});
       setHistory((current) => [{ id: data.history_id, time: new Date(data.saved_at || Date.now()).toLocaleString(), latest: data.latest_glucose, six: data.predictions.six_step.glucose_mg_dl, twelve: data.predictions.twelve_step.glucose_mg_dl, risk: data.risk_analysis.overall_label }, ...current.filter((item) => item.id !== data.history_id)]);
       navigate("forecast");
     } catch (requestError) {
@@ -180,7 +245,7 @@ function App() {
     setReportLoading(true);
     setError("");
     try {
-      const response = await fetch(`${API_URL}/api/history/${result.history_id}/report.pdf`);
+      const response = await apiFetch(`${API_URL}/api/history/${result.history_id}/report.pdf`);
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
         throw new Error(body.detail || `PDF download failed (HTTP ${response.status}).`);
@@ -214,7 +279,7 @@ function App() {
     setChatInput("");
     setChatLoading(true);
     try {
-      const response = await fetch(`${API_URL}/api/chat`, {
+      const response = await apiFetch(`${API_URL}/api/chat`, {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message, context: result ? { latest_glucose: result.latest_glucose, risk: result.risk_analysis?.overall_label } : {} }),
       });
       const data = await response.json().catch(() => ({}));
@@ -259,7 +324,7 @@ function App() {
     setHospitalLoading(true);
     setHospitalNotice("");
     try {
-      const response = await fetch(`${API_URL}/api/hospitals?lat=${location.lat}&lon=${location.lon}&radius=10000`);
+      const response = await apiFetch(`${API_URL}/api/hospitals?lat=${location.lat}&lon=${location.lon}&radius=10000`);
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.detail || `Hospital search failed (HTTP ${response.status}).`);
       setHospitals(data.hospitals || []);
@@ -274,6 +339,10 @@ function App() {
 
   const latestRisk = result?.risk_analysis;
   const navTitle = navigation.find((item) => item.id === page)?.label || "Overview";
+
+  if (!authToken) return (
+    <div className="auth-screen"><div className="auth-decoration auth-decoration-one"/><div className="auth-decoration auth-decoration-two"/><section className="auth-card"><div className="auth-brand"><div className="brand-mark"><Activity size={25}/></div><div><strong>GlycoAdapt</strong><span>GLUCOSE INTELLIGENCE</span></div></div><div className="auth-kicker">YOUR PERSONAL RESEARCH WORKSPACE</div><h1>{authMode === "login" ? "Welcome back" : "Create your account"}</h1><p className="auth-subtitle">Sign in to manage your glucose entries and saved prediction sessions.</p><form onSubmit={submitAuth} className="auth-form"><label>Email address<input type="email" value={authEmail} onChange={e=>setAuthEmail(e.target.value)} placeholder="you@example.com" required autoComplete="email"/></label><label>Password<input type="password" value={authPassword} onChange={e=>setAuthPassword(e.target.value)} placeholder="At least 8 characters" required minLength={8} autoComplete={authMode === "login" ? "current-password" : "new-password"}/></label>{authError && <div className="error-message">{authError}</div>}<button className="primary-button auth-submit" disabled={authBusy}>{authBusy ? "Please wait…" : authMode === "login" ? "Sign in" : "Create account"}<ArrowRight size={17}/></button></form><p className="auth-switch">{authMode === "login" ? "New to GlycoAdapt?" : "Already have an account?"} <button onClick={()=>{setAuthMode(authMode === "login" ? "register" : "login");setAuthError("");}}>{authMode === "login" ? "Create account" : "Sign in"}</button></p><div className="auth-note"><ShieldCheck size={16}/> Local prototype account. Use a unique password; do not reuse a sensitive password.</div></section><div className="auth-footer">GlycoAdapt · Academic research prototype · Not for clinical decisions</div></div>
+  );
 
   return (
     <div className="app-shell">
@@ -303,7 +372,7 @@ function App() {
         <header className="topbar">
           <button className="mobile-menu-button" onClick={() => setMobileMenu(true)} aria-label="Open menu"><Menu size={20} /></button>
           <div className="breadcrumb">Workspace <span>/</span> <strong>{navTitle}</strong></div>
-          <div className="topbar-right"><div className="prototype-pill"><span /> Research prototype</div><div className="user-avatar">G</div></div>
+          <div className="topbar-right"><div className="prototype-pill"><span /> Research prototype</div><span className="account-email">{currentUser?.email || "Account"}</span><button className="signout-button" onClick={signOut} title="Sign out"><LogOut size={16}/></button><div className="user-avatar">{(currentUser?.email || "G").slice(0,1).toUpperCase()}</div></div>
         </header>
 
         <div className="page-container">
@@ -334,7 +403,7 @@ function App() {
               </section>
 
               <div className="info-strip"><div className="info-icon"><AlertTriangle size={19} /></div><div><strong>Important medical safety notice</strong><p>GlucoRAG is an academic prototype. Its predictions and educational guidance are not clinically validated and must not be used for diagnosis, medication changes, insulin dosing, or emergency triage.</p></div></div>
-              {history.length > 0 && <section className="entry-card history-card"><div className="entry-card-heading"><div><h2>Recent session activity</h2><p>Prediction records are saved locally and remain available after restarting the app.</p></div></div><HistoryList history={history} onSelect={async (id) => { try { const response = await fetch(`${API_URL}/api/history/${id}`); if (!response.ok) throw new Error("Could not load saved review."); const saved = await response.json(); setResult({ ...saved.result, history_id: saved.id, saved_at: saved.created_at }); navigate("forecast"); } catch (e) { setError(e.message); } }} /></section>}
+              {history.length > 0 && <section className="entry-card history-card"><div className="entry-card-heading"><div><h2>Recent session activity</h2><p>Prediction records are saved locally and remain available after restarting the app.</p></div></div><HistoryList history={history} onSelect={async (id) => { try { const response = await apiFetch(`${API_URL}/api/history/${id}`); if (!response.ok) throw new Error("Could not load saved review."); const saved = await response.json(); setResult({ ...saved.result, history_id: saved.id, saved_at: saved.created_at }); navigate("forecast"); } catch (e) { setError(e.message); } }} /></section>}
             </>
           )}
 
@@ -342,8 +411,30 @@ function App() {
             <>
               <PageHeading eyebrow="MODEL INPUT" title="Enter glucose readings" description="Enter historical timestamped glucose values. GlucoRAG analyses these inputs; it does not monitor a live glucose sensor." />
               <form onSubmit={submitPrediction}>
+                <section className="entry-card nightscout-card">
+                  <div className="entry-card-heading"><div><h2>Choose glucose data source</h2><p>Use sample readings to test the app, connect a real Nightscout site, or enter values manually below.</p></div><span className="input-count">No connection needed for demo</span></div>
+                  <div className="source-mode-switch" role="group" aria-label="Glucose data source">
+                    <button type="button" className={glucoseSourceMode === "demo" ? "source-mode active" : "source-mode"} onClick={() => { setGlucoseSourceMode("demo"); setError(""); }}><Sparkles size={16}/> Demo mode</button>
+                    <button type="button" className={glucoseSourceMode === "nightscout" ? "source-mode active" : "source-mode"} onClick={() => { setGlucoseSourceMode("nightscout"); setError(""); }}><Activity size={16}/> Connect Nightscout</button>
+                  </div>
+                  {glucoseSourceMode === "demo" ? (
+                    <div className="demo-mode-panel">
+                      <div><strong>Try GlycoAdapt with sample data</strong><p>Loads 24 synthetic glucose readings from the local demo endpoint. No Nightscout URL, account, or token is required.</p></div>
+                      <button type="button" className="primary-button" onClick={loadDemoReadings} disabled={nightscoutLoading}>{nightscoutLoading ? <RefreshCw className="spin" size={16}/> : <Sparkles size={16}/>} {nightscoutLoading ? "Loading sample data…" : "Load demo readings"}</button>
+                    </div>
+                  ) : (
+                    <div className="meal-fields nightscout-fields">
+                      <label>Nightscout site URL<input type="url" placeholder="https://your-site.example.com" value={nightscoutUrl} onChange={(event) => setNightscoutUrl(event.target.value)} autoComplete="url" /></label>
+                      <label>Read-only access token (optional)<input type="password" placeholder="Enter read-only token if your site requires it" value={nightscoutToken} onChange={(event) => setNightscoutToken(event.target.value)} autoComplete="off" /></label>
+                      <label>Number of recent readings<select value={nightscoutCount} onChange={(event) => setNightscoutCount(event.target.value)}><option value="6">6 readings</option><option value="12">12 readings</option><option value="18">18 readings</option><option value="24">24 readings</option></select></label>
+                      <div className="nightscout-fetch-wrap"><button type="button" className="primary-button" onClick={fetchNightscoutReadings} disabled={nightscoutLoading}>{nightscoutLoading ? <RefreshCw className="spin" size={16} /> : <Activity size={16} />}{nightscoutLoading ? "Fetching readings…" : "Fetch glucose readings"}</button></div>
+                      <p className="meal-help">Enter your Nightscout site address and, if required, a read-only access token. Do not enter your Nightscout API_SECRET or administrator password. The token is used for this fetch only and is not saved. HTTPS URLs are required.</p>
+                    </div>
+                  )}
+                  {nightscoutNotice && <p className="nightscout-success">{nightscoutNotice}</p>}
+                </section>
                 <section className="entry-card">
-                  <div className="entry-card-heading"><div><h2>Historical CGM readings</h2><p>Enter 1 to 24 historical readings from your CGM or glucose log. These are manually submitted values, not a live data stream.</p></div><span className="input-count">{readings.length} / 24 readings</span></div>
+                  <div className="entry-card-heading"><div><h2>Glucose readings</h2><p>Review imported readings or enter/edit values manually. You can mix imported and manually corrected readings. Enter 1 to 24 timestamped values.</p></div><span className="input-count">{readings.length} / 24 readings</span></div>
                   <div className="entry-table-wrap"><table className="entry-table"><thead><tr><th>#</th><th>Date and time</th><th>Glucose value</th><th /></tr></thead><tbody>
                     {readings.map((item, index) => <tr key={item.id}><td className="row-number">{String(index + 1).padStart(2, "0")}</td><td><input className="table-input" type="datetime-local" value={item.timestamp} onChange={(event) => updateReading(item.id, "timestamp", event.target.value)} required /></td><td><div className="glucose-input-wrap"><input className="table-input glucose-input" type="number" min="1" max="1000" step="0.1" placeholder="e.g. 112" value={item.glucose} onChange={(event) => updateReading(item.id, "glucose", event.target.value)} required /><span>mg/dL</span></div></td><td><button type="button" className="remove-row" onClick={() => removeReading(item.id)} disabled={readings.length <= 1} aria-label="Remove reading"><Trash2 size={16} /></button></td></tr>)}
                   </tbody></table></div>
@@ -422,7 +513,7 @@ function App() {
                 </section>
                 <div className="info-strip"><div className="info-icon"><AlertTriangle size={19} /></div><div><strong>Interpretation and safety notice</strong><p>{result.notice} Risk categories are broad rule-based educational flags, not clinical alarms. GlucoRAG does not read a live CGM feed; it analyses the timestamped values entered for this prediction run.</p></div></div>
               </>}
-              {history.length > 0 && <section className="entry-card history-card"><div className="entry-card-heading"><div><h2>Session prediction history</h2><p>Saved in the local database. Select a record to reopen its full review.</p></div></div><HistoryList history={history} onSelect={async (id) => { try { const response = await fetch(`${API_URL}/api/history/${id}`); if (!response.ok) throw new Error("Could not load saved review."); const saved = await response.json(); setResult({ ...saved.result, history_id: saved.id, saved_at: saved.created_at }); navigate("forecast"); } catch (e) { setError(e.message); } }} /></section>}
+              {history.length > 0 && <section className="entry-card history-card"><div className="entry-card-heading"><div><h2>Session prediction history</h2><p>Saved in the local database. Select a record to reopen its full review.</p></div></div><HistoryList history={history} onSelect={async (id) => { try { const response = await apiFetch(`${API_URL}/api/history/${id}`); if (!response.ok) throw new Error("Could not load saved review."); const saved = await response.json(); setResult({ ...saved.result, history_id: saved.id, saved_at: saved.created_at }); navigate("forecast"); } catch (e) { setError(e.message); } }} /></section>}
             </>
           )}
 
